@@ -102,3 +102,177 @@ jobs:
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           docker push $REGISTRY/$IMAGE_NAME:${{ github.sha }}
+  deploy:
+    name: Deploy to Docker Sandbox
+    runs-on: [self-hosted, Windows, X64, taskmanagement-sandbox]
+    needs: build-image
+
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      packages: read
+
+    concurrency:
+      group: taskmanagement-sandbox
+      cancel-in-progress: false
+
+    timeout-minutes: 10
+
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ${{ github.repository }}
+      IMAGE_TAG: ${{ github.sha }}
+      CONTAINER_NAME: taskmanagement-api
+      HOST_PORT: 8080
+      CONTAINER_PORT: 8080
+      BASE_URL: http://localhost:8080
+
+    steps:
+      - name: Log in to Container Registry
+        shell: powershell
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $env:GHCR_TOKEN | docker login $env:REGISTRY `
+            --username "${{ github.actor }}" --password-stdin
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Registry authentication failed."
+          }
+
+      - name: Pull Docker image
+        shell: powershell
+        run: |
+          $image = "$env:REGISTRY/$env:IMAGE_NAME`:$env:IMAGE_TAG"
+
+          docker pull $image
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Docker image pull failed."
+          }
+
+      - name: Deploy application
+        shell: powershell
+        run: |
+          $image = "$env:REGISTRY/$env:IMAGE_NAME`:$env:IMAGE_TAG"
+
+          $existing = docker ps -aq --filter "name=^/$env:CONTAINER_NAME$"
+
+          if ($existing) {
+              docker rm -f $env:CONTAINER_NAME
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Container removal failed."
+              }
+          }
+
+          $ports = "127.0.0.1:$env:HOST_PORT`:$env:CONTAINER_PORT"
+
+          docker run -d `
+            --name $env:CONTAINER_NAME `
+            --restart unless-stopped `
+            -p $ports `
+            $image
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Deployment failed."
+          }
+
+      - name: Health check
+        shell: powershell
+        run: |
+          $healthy = $false
+          $healthUrl = "$env:BASE_URL/health"
+
+          for ($i = 0; $i -lt 15; $i++) {
+              try {
+                  $response = Invoke-WebRequest `
+                    -Uri $healthUrl `
+                    -UseBasicParsing `
+                    -TimeoutSec 5 `
+                    -ErrorAction Stop
+
+                  if ($response.StatusCode -eq 200 -and
+                      $response.Content.Trim() -eq "Healthy") {
+                      $healthy = $true
+                      break
+                  }
+              }
+              catch {
+                  Write-Host "Waiting for application startup..."
+              }
+
+              Start-Sleep -Seconds 2
+          }
+
+          if (-not $healthy) {
+              docker logs $env:CONTAINER_NAME
+              throw "Health check failed."
+          }
+
+          Write-Host "Health check passed."
+
+      - name: Business functionality smoke test
+        shell: powershell
+        run: |
+          $tasksUrl = "$env:BASE_URL/api/tasks"
+          $title = "Automated smoke test"
+          $description = "Verify deployed business functionality."
+
+          $body = @{
+              title = $title
+              description = $description
+          } | ConvertTo-Json
+
+          $task = Invoke-RestMethod `
+            -Uri $tasksUrl `
+            -Method Post `
+            -ContentType "application/json" `
+            -Body $body
+
+          if (-not $task.id) {
+              throw "Task creation failed."
+          }
+
+          $taskUrl = "$tasksUrl/$($task.id)"
+
+          try {
+              $createdTask = Invoke-RestMethod `
+                -Uri $taskUrl `
+                -Method Get
+
+              if ($createdTask.title -ne $title) {
+                  throw "Task retrieval failed."
+              }
+
+              Invoke-RestMethod `
+                -Uri "$taskUrl/complete" `
+                -Method Put
+
+              $completedTask = Invoke-RestMethod `
+                -Uri $taskUrl `
+                -Method Get
+
+              if ($completedTask.isCompleted -ne $true) {
+                  throw "Task completion failed."
+              }
+
+              Write-Host "Business functionality smoke test passed."
+          }
+          finally {
+              Invoke-RestMethod `
+                -Uri $taskUrl `
+                -Method Delete
+          }
+
+      - name: Show deployment status
+        shell: powershell
+        run: |
+          docker ps --filter "name=$env:CONTAINER_NAME"
+          docker logs --tail 20 $env:CONTAINER_NAME
+
+      - name: Log out from Container Registry
+        if: always()
+        shell: powershell
+        run: docker logout $env:REGISTRY
